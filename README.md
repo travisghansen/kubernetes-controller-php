@@ -5,6 +5,24 @@ watches or standard RESTful calls.
 # Example
 See [sample.php](sample.php)
 
+# Plugin init failures
+`pluginInitFailureMode` controls what happens when a plugin `init()` fails (throws an `Exception` or `Error`):
+
+ * `throw` (default): the failure propagates to the caller (historical behavior), note that when the config is loaded
+   from a `ConfigMap` this happens inside a watch callback where the failure is swallowed, leaving the failed plugin
+   registered and the remaining plugins not loaded
+ * `exit`: the failure is logged and the process exits with code `1` (ie: let kubernetes restart the pod)
+ * `retry`: the failure is logged, the remaining plugins are loaded and init of the failed plugin is retried with
+   backoff (`pluginInitRetryBackoffInitial` seconds doubling up to `pluginInitRetryBackoffMax`, defaults `5` / `300`)
+
+```
+$controller = new KubernetesController\Controller($name, $kubernetesClient, [
+    'pluginInitFailureMode' => 'retry',
+    //'pluginInitRetryBackoffInitial' => 5,
+    //'pluginInitRetryBackoffMax' => 300,
+]);
+```
+
 # TODO
  * add pre/post config loaded hooks
  * add controller init hook

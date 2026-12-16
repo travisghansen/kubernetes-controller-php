@@ -16,6 +16,27 @@ use KubernetesClient\Dotty\DotAccess;
 class Controller
 {
     /**
+     * Plugin init() failure modes
+     *
+     * throw: the failure propagates to the caller (historical behavior)
+     * exit: the failure is logged and the process exits with a non-zero code
+     * retry: the failure is logged, the plugin is skipped (other plugins are still loaded) and init is retried with backoff
+     */
+    const PLUGIN_INIT_FAILURE_MODE_THROW = 'throw';
+    const PLUGIN_INIT_FAILURE_MODE_EXIT = 'exit';
+    const PLUGIN_INIT_FAILURE_MODE_RETRY = 'retry';
+
+    /**
+     * Default initial delay (seconds) before retrying a failed plugin init, doubled on each consecutive failure
+     */
+    const DEFAULT_PLUGIN_INIT_RETRY_BACKOFF_INITIAL = 5;
+
+    /**
+     * Default maximum delay (seconds) before retrying a failed plugin init
+     */
+    const DEFAULT_PLUGIN_INIT_RETRY_BACKOFF_MAX = 300;
+
+    /**
      * Controller ID
      *
      * @var string
@@ -119,6 +140,34 @@ class Controller
     private $storeName;
 
     /**
+     * Behavior when a plugin init() fails (see PLUGIN_INIT_FAILURE_MODE_*)
+     *
+     * @var string
+     */
+    private $pluginInitFailureMode = self::PLUGIN_INIT_FAILURE_MODE_THROW;
+
+    /**
+     * Initial delay (seconds) before retrying a failed plugin init
+     *
+     * @var int
+     */
+    private $pluginInitRetryBackoffInitial = self::DEFAULT_PLUGIN_INIT_RETRY_BACKOFF_INITIAL;
+
+    /**
+     * Maximum delay (seconds) before retrying a failed plugin init
+     *
+     * @var int
+     */
+    private $pluginInitRetryBackoffMax = self::DEFAULT_PLUGIN_INIT_RETRY_BACKOFF_MAX;
+
+    /**
+     * Plugins waiting for an init retry (retry mode), keyed by plugin id
+     *
+     * @var array
+     */
+    private $failedPlugins = [];
+
+    /**
      * Controller constructor.
      *
      * @param $name
@@ -160,6 +209,26 @@ class Controller
             $this->storeName = $options['storeName'];
         } else {
             $this->storeName = $name.'-store';
+        }
+
+        if (isset($options['pluginInitFailureMode'])) {
+            $modes = [
+                self::PLUGIN_INIT_FAILURE_MODE_THROW,
+                self::PLUGIN_INIT_FAILURE_MODE_EXIT,
+                self::PLUGIN_INIT_FAILURE_MODE_RETRY,
+            ];
+            if (!in_array($options['pluginInitFailureMode'], $modes, true)) {
+                throw new \Exception('invalid pluginInitFailureMode: '.$options['pluginInitFailureMode'].' (valid: '.implode(', ', $modes).')');
+            }
+            $this->pluginInitFailureMode = $options['pluginInitFailureMode'];
+        }
+
+        if (isset($options['pluginInitRetryBackoffInitial'])) {
+            $this->pluginInitRetryBackoffInitial = max(0, (int) $options['pluginInitRetryBackoffInitial']);
+        }
+
+        if (isset($options['pluginInitRetryBackoffMax'])) {
+            $this->pluginInitRetryBackoffMax = max($this->pluginInitRetryBackoffInitial, (int) $options['pluginInitRetryBackoffMax']);
         }
     }
 
@@ -350,6 +419,93 @@ class Controller
         }
 
         $this->plugins = [];
+        $this->failedPlugins = [];
+    }
+
+    /**
+     * Get the plugin init failure mode
+     *
+     * @return string
+     */
+    public function getPluginInitFailureMode()
+    {
+        return $this->pluginInitFailureMode;
+    }
+
+    /**
+     * Instantiate and init a plugin honoring the configured failure mode
+     *
+     * @param $className
+     * @param $pluginId
+     * @param int $attempt
+     * @throws \Throwable
+     */
+    private function startPlugin($className, $pluginId, $attempt = 1)
+    {
+        $plugin = new $className($this);
+
+        // historical behavior: registered before init, failures propagate to the caller
+        if ($this->pluginInitFailureMode == self::PLUGIN_INIT_FAILURE_MODE_THROW) {
+            $this->plugins[] = $plugin;
+            $plugin->init();
+            return;
+        }
+
+        try {
+            $plugin->init();
+        } catch (\Throwable $e) {
+            $this->log("plugin {$pluginId} failed to initialize: ".$e->getMessage());
+
+            // release anything (ie: watches) the partially initialized plugin may hold
+            try {
+                $plugin->deinit();
+            } catch (\Throwable $deinitException) {
+                $this->log("plugin {$pluginId} failed to deinit: ".$deinitException->getMessage());
+            }
+            // watch closures reference the plugin (cycle), collect now so open connections are closed
+            unset($plugin);
+            gc_collect_cycles();
+
+            if ($this->pluginInitFailureMode == self::PLUGIN_INIT_FAILURE_MODE_EXIT) {
+                $this->log("exiting due to plugin {$pluginId} init failure (pluginInitFailureMode: exit)");
+                exit(1);
+            }
+
+            $delay = (int) min(
+                $this->pluginInitRetryBackoffInitial * pow(2, min($attempt - 1, 30)),
+                $this->pluginInitRetryBackoffMax
+            );
+            $this->failedPlugins[$pluginId] = [
+                'className' => $className,
+                'attempt' => $attempt,
+                'nextAttemptTime' => time() + $delay,
+            ];
+            $this->log("retrying plugin {$pluginId} init in {$delay}s (attempt {$attempt} failed)");
+
+            return;
+        }
+
+        unset($this->failedPlugins[$pluginId]);
+        $this->plugins[] = $plugin;
+
+        if ($attempt > 1) {
+            $this->log("plugin {$pluginId} initialized after {$attempt} attempts");
+        }
+    }
+
+    /**
+     * Retry init of failed plugins that are due (retry mode)
+     */
+    private function retryFailedPlugins()
+    {
+        foreach ($this->failedPlugins as $pluginId => $failed) {
+            if (time() < $failed['nextAttemptTime']) {
+                continue;
+            }
+
+            $this->log("retrying init of plugin {$pluginId}");
+            $this->startPlugin($failed['className'], $pluginId, $failed['attempt'] + 1);
+        }
     }
 
     /**
@@ -465,9 +621,7 @@ class Controller
 
             foreach ($this->registeredPlugins as $className) {
                 if ($className::getPluginId() == $pluginId) {
-                    $plugin = new $className($this);
-                    $this->plugins[] = $plugin;
-                    $plugin->init();
+                    $this->startPlugin($className, $pluginId);
                     continue 2;
                 }
             }
@@ -561,6 +715,9 @@ class Controller
         if ($storeEnabled) {
             $this->store->readWatches();
         }
+
+        // retry plugins which failed to init
+        $this->retryFailedPlugins();
 
         // process plugins
         foreach ($this->plugins as $plugin) {
