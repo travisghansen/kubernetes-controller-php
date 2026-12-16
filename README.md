@@ -23,6 +23,23 @@ $controller = new KubernetesController\Controller($name, $kubernetesClient, [
 ]);
 ```
 
+# Action failures
+When a plugin `doAction()` fails (returns `false`) the action is attempted again later. `actionFailureMode` controls
+how:
+
+ * `throw` (default): failed actions are retried every `30` seconds and exceptions escaping `doAction()` propagate
+   (historical behavior, ie: the process exits)
+ * `retry`: exceptions escaping `doAction()` are logged and treated as a failed action, failed actions are retried
+   with backoff (`actionRetryBackoffInitial` seconds doubling up to `actionRetryBackoffMax`, defaults `30` / `300`)
+
+```
+$controller = new KubernetesController\Controller($name, $kubernetesClient, [
+    'actionFailureMode' => 'retry',
+    //'actionRetryBackoffInitial' => 30,
+    //'actionRetryBackoffMax' => 300,
+]);
+```
+
 # Config reloads
 The config `ConfigMap` is tracked with a `ListWatch` (see `travisghansen/kubernetes-client-php`), plugins are only
 re-initialized when the parsed config actually changes; metadata-only changes and watch reconnects (ie: after a

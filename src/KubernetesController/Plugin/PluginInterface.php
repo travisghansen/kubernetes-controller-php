@@ -43,7 +43,8 @@ interface PluginInterface
 
     /**
      * Invoked by the controller after delayedAction() has been invoked.  Note that if the action fails, the controller
-     * will continue to attempt the action after configured time duration (Controller->$failedActionWaitTime). Generally
+     * will continue to attempt the action after configured time duration (Controller->$failedActionWaitTime, or with
+     * backoff when actionFailureMode is retry). Generally
      * this is useful for idempotent actions that can be performed based on cluster state (no arguments are passed)
      * repeatedly without side-effect.  For example, ensuring that the configuration of an ingress controller wholly
      * matches cluster state.

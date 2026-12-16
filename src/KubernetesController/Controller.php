@@ -37,6 +37,22 @@ class Controller
     const DEFAULT_PLUGIN_INIT_RETRY_BACKOFF_MAX = 300;
 
     /**
+     * Failed plugin actions (doAction() returning false) are retried every failedActionWaitTime seconds, exceptions
+     * escaping doAction() propagate (historical behavior)
+     */
+    const ACTION_FAILURE_MODE_THROW = 'throw';
+
+    /**
+     * Exceptions escaping doAction() are logged and treated as a failed action, failed actions are retried with
+     * backoff (actionRetryBackoffInitial seconds doubling up to actionRetryBackoffMax)
+     */
+    const ACTION_FAILURE_MODE_RETRY = 'retry';
+
+    const DEFAULT_ACTION_RETRY_BACKOFF_INITIAL = 30;
+
+    const DEFAULT_ACTION_RETRY_BACKOFF_MAX = 300;
+
+    /**
      * Controller ID
      *
      * @var string
@@ -63,6 +79,27 @@ class Controller
      * @var int
      */
     private $failedActionWaitTime = 30;
+
+    /**
+     * Behavior when a plugin action fails (see ACTION_FAILURE_MODE_*)
+     *
+     * @var string
+     */
+    private $actionFailureMode = self::ACTION_FAILURE_MODE_THROW;
+
+    /**
+     * Initial delay (seconds) before retrying a failed plugin action (retry mode)
+     *
+     * @var int
+     */
+    private $actionRetryBackoffInitial = self::DEFAULT_ACTION_RETRY_BACKOFF_INITIAL;
+
+    /**
+     * Maximum delay (seconds) before retrying a failed plugin action (retry mode)
+     *
+     * @var int
+     */
+    private $actionRetryBackoffMax = self::DEFAULT_ACTION_RETRY_BACKOFF_MAX;
 
     /**
      * kubernetes client
@@ -229,6 +266,25 @@ class Controller
 
         if (isset($options['pluginInitRetryBackoffMax'])) {
             $this->pluginInitRetryBackoffMax = max($this->pluginInitRetryBackoffInitial, (int) $options['pluginInitRetryBackoffMax']);
+        }
+
+        if (isset($options['actionFailureMode'])) {
+            $modes = [
+                self::ACTION_FAILURE_MODE_THROW,
+                self::ACTION_FAILURE_MODE_RETRY,
+            ];
+            if (!in_array($options['actionFailureMode'], $modes, true)) {
+                throw new \Exception('invalid actionFailureMode: '.$options['actionFailureMode'].' (valid: '.implode(', ', $modes).')');
+            }
+            $this->actionFailureMode = $options['actionFailureMode'];
+        }
+
+        if (isset($options['actionRetryBackoffInitial'])) {
+            $this->actionRetryBackoffInitial = max(0, (int) $options['actionRetryBackoffInitial']);
+        }
+
+        if (isset($options['actionRetryBackoffMax'])) {
+            $this->actionRetryBackoffMax = max($this->actionRetryBackoffInitial, (int) $options['actionRetryBackoffMax']);
         }
     }
 
@@ -430,6 +486,34 @@ class Controller
     public function getPluginInitFailureMode()
     {
         return $this->pluginInitFailureMode;
+    }
+
+    /**
+     * Behavior when a plugin action fails (see ACTION_FAILURE_MODE_*)
+     *
+     * @return string
+     */
+    public function getActionFailureMode()
+    {
+        return $this->actionFailureMode;
+    }
+
+    /**
+     * Seconds to wait before re-attempting a failed plugin action
+     *
+     * @param int $failureCount consecutive failed attempts
+     * @return int
+     */
+    public function getFailedActionWaitTime($failureCount)
+    {
+        if ($this->actionFailureMode != self::ACTION_FAILURE_MODE_RETRY) {
+            return $this->failedActionWaitTime;
+        }
+
+        return (int) min(
+            $this->actionRetryBackoffInitial * pow(2, min(max($failureCount, 1) - 1, 30)),
+            $this->actionRetryBackoffMax
+        );
     }
 
     /**
@@ -731,7 +815,7 @@ class Controller
 
             if ($plugin->getActionRequired()) {
                 // be patient in failure scenarios
-                if (!$plugin->getLastActionSuccess() && ((time() - $this->failedActionWaitTime) <= $plugin->getLastActionAttemptTime())) {
+                if (!$plugin->getLastActionSuccess() && ((time() - $this->getFailedActionWaitTime($plugin->getActionFailureCount())) <= $plugin->getLastActionAttemptTime())) {
                     continue;
                 }
 

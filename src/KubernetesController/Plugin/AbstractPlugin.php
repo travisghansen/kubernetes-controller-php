@@ -62,6 +62,13 @@ abstract class AbstractPlugin implements PluginInterface
     private $lastActionFailTime;
 
     /**
+     * Consecutive failed actions
+     *
+     * @var int
+     */
+    private $actionFailureCount = 0;
+
+    /**
      * Plugin state
      *
      * @var array
@@ -107,18 +114,47 @@ abstract class AbstractPlugin implements PluginInterface
     final public function invokeAction()
     {
         $time = time();
-        $success = $this->doAction();
+        $controller = $this->getController();
+        $retryMode = $controller->getActionFailureMode() == \KubernetesController\Controller::ACTION_FAILURE_MODE_RETRY;
+
+        if ($retryMode) {
+            try {
+                $success = (bool) $this->doAction();
+            } catch (\Throwable $e) {
+                $this->log('action failed: '.$e->getMessage());
+                $success = false;
+            }
+        } else {
+            $success = $this->doAction();
+        }
+
         $this->actionRequired = !$success;
         $this->lastActionSuccess = $success;
         $this->lastActionAttemptTime = $time;
 
         if ($success) {
             $this->lastActionSuccessTime = $time;
+            $this->actionFailureCount = 0;
         } else {
             $this->lastActionFailTime = $time;
+            $this->actionFailureCount++;
+            if ($retryMode) {
+                $delay = $controller->getFailedActionWaitTime($this->actionFailureCount);
+                $this->log("retrying action in {$delay}s (attempt {$this->actionFailureCount} failed)");
+            }
         }
 
         return $success;
+    }
+
+    /**
+     * Consecutive failed actions
+     *
+     * @return int
+     */
+    final public function getActionFailureCount()
+    {
+        return $this->actionFailureCount;
     }
 
     /**
