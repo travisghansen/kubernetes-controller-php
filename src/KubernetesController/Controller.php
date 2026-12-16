@@ -583,12 +583,17 @@ class Controller
 
     public function setConfig($config)
     {
-        if (isset($this->state['config'])) {
-            $this->state['deleted_config'] = $this->state['config'];
+        if ($config !== null && !is_array($config)) {
+            $config = yaml_parse($config);
         }
 
-        if (!is_array($config)) {
-            $config = yaml_parse($config);
+        // only (re)initialize plugins when the config actually changed (ie: not for metadata-only changes)
+        if (!empty($config) && $this->getConfigLoaded() && $config == $this->state['config']) {
+            return;
+        }
+
+        if (isset($this->state['config'])) {
+            $this->state['deleted_config'] = $this->state['config'];
         }
 
         $this->state['config'] = $config;
@@ -669,8 +674,7 @@ class Controller
 
         //controller config
         if ($configMapEnabled) {
-            $watch = $kubernetesClient->createWatch("/api/v1/watch/namespaces/{$configMapNamespace}/configmaps/{$configMapName}", [], $this->getConfigMapWatchCallback());
-            $watches->addWatch($watch);
+            $watches->addWatch($this->createConfigMapWatch($configMapNamespace, $configMapName));
         }
 
         if (isset($_ENV['USE_REACTPHP_LOOP']) && $_ENV['USE_REACTPHP_LOOP'] == '1' && class_exists('\React\EventLoop\Loop')) {
@@ -757,6 +761,45 @@ class Controller
         if ($storeEnabled) {
             $this->store->readWatches();
         }
+    }
+
+    /**
+     * List + watch the controller ConfigMap
+     *
+     * NOTE: a ListWatch (bookmarks, duplicate events dropped, resync only emitting real differences) prevents the
+     * ConfigMap being replayed as ADDED after the watch expires (410 Gone) which re-initialized all plugins
+     *
+     * @param $configMapNamespace
+     * @param $configMapName
+     * @return \KubernetesClient\Watch
+     */
+    private function createConfigMapWatch($configMapNamespace, $configMapName)
+    {
+        $callback = $this->getConfigMapWatchCallback();
+        $listWatch = $this->getKubernetesClient()->createListWatch(
+            "/api/v1/namespaces/{$configMapNamespace}/configmaps",
+            ['fieldSelector' => "metadata.name={$configMapName}"],
+            $callback
+        );
+
+        $attempt = 0;
+        while (true) {
+            try {
+                $items = $listWatch->list();
+                break;
+            } catch (\Exception $e) {
+                $attempt++;
+                $delay = min(5 * (2 ** min($attempt - 1, 10)), 60);
+                $this->log("failed to list ConfigMap {$configMapNamespace}/{$configMapName}: {$e->getMessage()}, retrying in {$delay}s");
+                sleep($delay);
+            }
+        }
+
+        foreach ($items as $item) {
+            $callback(['type' => 'ADDED', 'object' => $item, 'oldObject' => null], $listWatch);
+        }
+
+        return $listWatch->getWatch();
     }
 
     /**

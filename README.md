@@ -23,6 +23,11 @@ $controller = new KubernetesController\Controller($name, $kubernetesClient, [
 ]);
 ```
 
+# Config reloads
+The config `ConfigMap` is tracked with a `ListWatch` (see `travisghansen/kubernetes-client-php`), plugins are only
+re-initialized when the parsed config actually changes; metadata-only changes and watch reconnects (ie: after a
+`410 Gone`) do not re-initialize plugins.
+
 # TODO
  * add pre/post config loaded hooks
  * add controller init hook

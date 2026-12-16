@@ -141,6 +141,8 @@ class Store
         // create watch
         $params = [
             'resourceVersion' => DotAccess::get($response, 'metadata.resourceVersion'),
+            // keep the resourceVersion fresh, fewer 410 Gone (re-reading the whole store)
+            'allowWatchBookmarks' => 'true',
         ];
         $watch = $kubernetesClient->createWatch("/api/v1/watch/namespaces/{$storeNamespace}/configmaps/{$storeName}", $params, $this->getConfigMapWatchCallback());
         $this->addWatch($watch);
