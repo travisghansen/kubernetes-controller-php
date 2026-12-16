@@ -121,31 +121,28 @@ class Store
             }
         }
 
-        // load initial data
-        $data = DotAccess::get($response, 'data', null);
-        if (!empty($data)) {
-            if (is_array($data)) {
-                array_walk($data, function (&$item, $key) {
-                    $item = json_decode($item, true);
-                });
-            }
+        // list + watch (bookmarks, duplicate events dropped, resync only emitting real differences)
+        $callback = $this->getConfigMapWatchCallback();
+        $listWatch = $kubernetesClient->createListWatch(
+            "/api/v1/namespaces/{$storeNamespace}/configmaps",
+            ['fieldSelector' => "metadata.name={$storeName}"],
+            $callback
+        );
 
-            if (is_object($data)) {
-                foreach ($data as &$item) {
-                    $item = json_decode($item, true);
-                }
-            }
+        try {
+            $items = $listWatch->list();
+        } catch (\Exception $e) {
+            // init is retried by the controller
+            $this->controller->log("failed to list store ConfigMap {$storeNamespace}/{$storeName}: {$e->getMessage()}");
+            return;
         }
-        $this->data = $data;
 
-        // create watch
-        $params = [
-            'resourceVersion' => DotAccess::get($response, 'metadata.resourceVersion'),
-            // keep the resourceVersion fresh, fewer 410 Gone (re-reading the whole store)
-            'allowWatchBookmarks' => 'true',
-        ];
-        $watch = $kubernetesClient->createWatch("/api/v1/watch/namespaces/{$storeNamespace}/configmaps/{$storeName}", $params, $this->getConfigMapWatchCallback());
-        $this->addWatch($watch);
+        // load initial data
+        foreach ($items as $item) {
+            $callback(['type' => 'ADDED', 'object' => $item, 'oldObject' => null], $listWatch);
+        }
+
+        $this->addWatch($listWatch->getWatch());
 
         $this->initialized = true;
         $this->controller->log('store successfully initialized');
